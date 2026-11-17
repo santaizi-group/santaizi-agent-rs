@@ -29,6 +29,25 @@ curl -fSL https://raw.githubusercontent.com/santaizi-group/santanzi-dashboard/ma
 
 能力开关、IP 上报和 `--server-ip` 与 Go 探针安装脚本相同，写入配置和拨号缓存；服务进程只带 `--config`。
 
+### 本地 zip / 私有源安装
+
+内网或离线环境不连 GitHub 时，用本地 zip 安装（仅 Linux amd64 / arm64；目标机需 `curl` 与 `unzip`）。zip 内二进制须位于根目录、文件名固定为 `santaizi-agent-rs`；建议按官方命名 `santaizi-agent-rs_linux_<架构>.zip`。同目录放 `checksums.txt` 会校验 SHA256（条目名须与 zip 文件名一致），没有则不校验。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/santaizi-group/santaizi-dashboard-rs/main/script/install_agent_rs.sh \
+  | bash -s -- install_agent panel.example.com 5555 <secret> --tls \
+    --bin-path /srv/santaizi-agent-rs_linux_amd64.zip
+```
+
+`--bin-path` 指向目标机上的路径，执行前先把 zip 传到机器；等价环境变量 `SANTAIZI_AGENT_RS_BIN_PATH`。内网 HTTP 镜像用 `--bin-url`（与 `--bin-path` 互斥）。已安装的探针用本地 zip 换二进制，不重装、不改配置与身份：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/santaizi-group/santaizi-dashboard-rs/main/script/upgrade_agent.sh \
+  | bash -s -- --bin-path /srv/santaizi-agent-rs_linux_amd64.zip
+```
+
+面板后台「复制一键命令」默认拉取归档 Go 面板仓的旧脚本（没有 `--bin-path`），本地 zip 场景须改用上面 `santaizi-dashboard-rs` 仓的脚本地址。
+
 本机升级（保留配置 / 身份；同一条命令会识别 Rust 并从本仓换包）：
 
 ```bash
