@@ -3,8 +3,11 @@
 
 use crate::config::CapabilityConfig;
 use crate::pb;
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -12,6 +15,7 @@ use tokio::time::timeout;
 const HTTP_FALLBACK: Duration = Duration::from_secs(30);
 const ICMP_FALLBACK: Duration = Duration::from_secs(20);
 const TCP_FALLBACK: Duration = Duration::from_secs(10);
+const MAX_CANDIDATE_IPS: usize = 4;
 const USER_AGENT: &str = "Mozilla/5.0 Santaizi-Agent";
 
 pub async fn execute(caps: &CapabilityConfig, request: pb::ProbeRequest) -> pb::ProbeResult {
@@ -89,17 +93,64 @@ fn join_host_port(host: &str, port: u32) -> String {
     }
 }
 
-async fn lookup_ip(host_or_ip: &str) -> Result<IpAddr, String> {
-    if let Ok(ip) = host_or_ip.parse::<IpAddr>() {
-        return Ok(ip);
+/// 去重并按 IPv4/IPv6 交错排布（优先覆盖两个地址族，避免双栈域名在单栈主机上卡死在不可达族）。
+fn interleave_ip_families(ips: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
+    let mut seen = HashSet::new();
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for ip in ips {
+        if !seen.insert(ip) {
+            continue;
+        }
+        if ip.is_ipv4() {
+            v4.push(ip);
+        } else {
+            v6.push(ip);
+        }
     }
-    let mut addrs = tokio::net::lookup_host((host_or_ip, 0))
+    let mut out = Vec::with_capacity((v4.len() + v6.len()).min(MAX_CANDIDATE_IPS));
+    let mut i4 = v4.into_iter();
+    let mut i6 = v6.into_iter();
+    while out.len() < MAX_CANDIDATE_IPS {
+        let mut pushed = false;
+        if let Some(ip) = i4.next() {
+            out.push(ip);
+            pushed = true;
+            if out.len() >= MAX_CANDIDATE_IPS {
+                break;
+            }
+        }
+        if let Some(ip) = i6.next() {
+            out.push(ip);
+            pushed = true;
+        }
+        if !pushed {
+            break;
+        }
+    }
+    out
+}
+
+async fn lookup_ips(host_or_ip: &str) -> Result<Vec<IpAddr>, String> {
+    let bare = host_or_ip
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
+    if bare.is_empty() {
+        return Err("host is required".into());
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+    let addrs = tokio::net::lookup_host((bare, 0))
         .await
         .map_err(|e| e.to_string())?;
-    addrs
-        .next()
-        .map(|a| a.ip())
-        .ok_or_else(|| format!("cannot resolve {host_or_ip}"))
+    let candidates = interleave_ip_families(addrs.map(|a| a.ip()));
+    if candidates.is_empty() {
+        return Err(format!("cannot resolve {bare}"));
+    }
+    Ok(candidates)
 }
 
 async fn http_probe(request: pb::HttpProbeRequest, dns: &[String], result: &mut pb::ProbeResult) {
@@ -236,7 +287,7 @@ async fn resolve_first(dns: &[String], host: &str) -> Option<IpAddr> {
     looked
         .ok()
         .and_then(|r| r.ok())
-        .and_then(|ips| ips.into_iter().next())
+        .and_then(|ips| interleave_ip_families(ips).into_iter().next())
 }
 
 struct AltService {
@@ -437,39 +488,69 @@ async fn http3_check(
     }
 }
 
+fn candidate_budget(remaining: Duration, remaining_candidates: usize, floor: Duration) -> Duration {
+    if remaining_candidates <= 1 {
+        return remaining;
+    }
+    let share = remaining / remaining_candidates as u32;
+    share.max(floor).min(remaining)
+}
+
 async fn tcp_probe(request: pb::TcpProbeRequest, result: &mut pb::ProbeResult) {
     if request.host.trim().is_empty() || request.port == 0 || request.port > 65535 {
         result.error = "TCP probe requires a host and valid port".into();
         return;
     }
-    let ip = match lookup_ip(request.host.trim()).await {
-        Ok(ip) => ip,
+    let ips = match lookup_ips(request.host.trim()).await {
+        Ok(ips) => ips,
         Err(e) => {
             result.error = e;
             return;
         }
     };
-    result.detail = Some(pb::probe_result::Detail::Tcp(pb::TcpProbeResult {
-        resolved_ip: ip.to_string(),
-    }));
-    let addr = join_host_port(&ip.to_string(), request.port);
     let timeout_d = bounded_timeout(request.timeout_ms, TCP_FALLBACK);
-    let started = Instant::now();
-    match timeout(timeout_d, TcpStream::connect(&addr)).await {
-        Ok(Ok(stream)) => {
-            result.delay_ms = started.elapsed().as_secs_f64() * 1000.0;
-            drop(stream);
-            result.successful = true;
+    let deadline = Instant::now() + timeout_d;
+    let mut last_error = String::new();
+    let mut last_ip = ips[0];
+    let mut last_delay_ms = 0.0;
+    for (idx, ip) in ips.iter().copied().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
         }
-        Ok(Err(e)) => {
-            result.delay_ms = started.elapsed().as_secs_f64() * 1000.0;
-            result.error = e.to_string();
-        }
-        Err(_) => {
-            result.delay_ms = started.elapsed().as_secs_f64() * 1000.0;
-            result.error = "tcp probe timed out".into();
+        let budget = candidate_budget(remaining, ips.len() - idx, Duration::from_secs(1));
+        let addr = join_host_port(&ip.to_string(), request.port);
+        let started = Instant::now();
+        last_ip = ip;
+        match timeout(budget, TcpStream::connect(&addr)).await {
+            Ok(Ok(stream)) => {
+                result.delay_ms = started.elapsed().as_secs_f64() * 1000.0;
+                result.detail = Some(pb::probe_result::Detail::Tcp(pb::TcpProbeResult {
+                    resolved_ip: ip.to_string(),
+                }));
+                drop(stream);
+                result.successful = true;
+                return;
+            }
+            Ok(Err(e)) => {
+                last_delay_ms = started.elapsed().as_secs_f64() * 1000.0;
+                last_error = e.to_string();
+            }
+            Err(_) => {
+                last_delay_ms = started.elapsed().as_secs_f64() * 1000.0;
+                last_error = "tcp probe timed out".into();
+            }
         }
     }
+    result.detail = Some(pb::probe_result::Detail::Tcp(pb::TcpProbeResult {
+        resolved_ip: last_ip.to_string(),
+    }));
+    result.delay_ms = last_delay_ms;
+    result.error = if last_error.is_empty() {
+        "tcp probe timed out".into()
+    } else {
+        last_error
+    };
 }
 
 async fn icmp_probe(request: pb::IcmpProbeRequest, result: &mut pb::ProbeResult) {
@@ -477,8 +558,8 @@ async fn icmp_probe(request: pb::IcmpProbeRequest, result: &mut pb::ProbeResult)
         result.error = "ICMP probe host is required".into();
         return;
     }
-    let ip = match lookup_ip(request.host.trim()).await {
-        Ok(ip) => ip,
+    let ips = match lookup_ips(request.host.trim()).await {
+        Ok(ips) => ips,
         Err(e) => {
             result.error = e;
             return;
@@ -493,31 +574,55 @@ async fn icmp_probe(request: pb::IcmpProbeRequest, result: &mut pb::ProbeResult)
     }
     let timeout_d = bounded_timeout(request.timeout_ms, ICMP_FALLBACK);
     let started = Instant::now();
-    match tokio::task::spawn_blocking(move || icmp_ping(ip, count, timeout_d)).await {
-        Ok(Ok((sent, received, avg))) => {
-            result.detail = Some(pb::probe_result::Detail::Icmp(pb::IcmpProbeResult {
-                packets_sent: sent,
-                packets_received: received,
-            }));
-            if received == 0 {
-                result.delay_ms = started.elapsed().as_secs_f64() * 1000.0;
-                result.error = "no ICMP reply received".into();
-            } else {
-                result.delay_ms = avg
-                    .map(|d| d.as_secs_f64() * 1000.0)
-                    .unwrap_or_else(|| started.elapsed().as_secs_f64() * 1000.0);
-                result.successful = true;
+    let deadline = started + timeout_d;
+    let mut last_stats: Option<(u32, u32)> = None;
+    let mut last_error = String::new();
+
+    for (idx, ip) in ips.iter().copied().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let budget = candidate_budget(remaining, ips.len() - idx, Duration::from_secs(2));
+        match tokio::task::spawn_blocking(move || icmp_ping(ip, count, budget)).await {
+            Ok(Ok((sent, received, avg))) => {
+                last_stats = Some((sent, received));
+                if received > 0 {
+                    result.detail = Some(pb::probe_result::Detail::Icmp(pb::IcmpProbeResult {
+                        packets_sent: sent,
+                        packets_received: received,
+                    }));
+                    result.delay_ms = avg
+                        .map(|d| d.as_secs_f64() * 1000.0)
+                        .unwrap_or_else(|| started.elapsed().as_secs_f64() * 1000.0);
+                    result.successful = true;
+                    return;
+                }
+                if last_error.is_empty() {
+                    last_error = "no ICMP reply received".into();
+                }
+            }
+            Ok(Err(e)) => {
+                last_error = e;
+            }
+            Err(e) => {
+                last_error = e.to_string();
             }
         }
-        Ok(Err(e)) => {
-            result.delay_ms = started.elapsed().as_secs_f64() * 1000.0;
-            result.error = e;
-        }
-        Err(e) => {
-            result.delay_ms = started.elapsed().as_secs_f64() * 1000.0;
-            result.error = e.to_string();
-        }
     }
+
+    if let Some((sent, received)) = last_stats {
+        result.detail = Some(pb::probe_result::Detail::Icmp(pb::IcmpProbeResult {
+            packets_sent: sent,
+            packets_received: received,
+        }));
+    }
+    result.delay_ms = started.elapsed().as_secs_f64() * 1000.0;
+    result.error = if last_error.is_empty() {
+        "no ICMP reply received".into()
+    } else {
+        last_error
+    };
 }
 
 // RFC 1071 16 位反码和。SOCK_RAW + IPPROTO_ICMP 内核不代算 ICMP checksum，
@@ -539,9 +644,20 @@ fn icmp_checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+#[cfg(unix)]
+static ICMP_IDENT_SEQ: AtomicU16 = AtomicU16::new(1);
+
+/// 进程内唯一非零 ICMP raw ident，避免并发探测同一时刻撞车。
+#[cfg(unix)]
+fn next_raw_ident() -> u16 {
+    let seq = ICMP_IDENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ident = (std::process::id() as u16).wrapping_add(seq);
+    if ident == 0 { 1 } else { ident }
+}
+
 // 判断收到的包是否为本次探测的 echo reply。
-// SOCK_RAW 的 IPv4 包自带 20 字节 IP 头；DGRAM 与 IPv6 收到的直接是 ICMP 报文。
-// IPPROTO_ICMP raw socket 会收到所有 ICMP 流量，type/ident/seq 必须全部匹配。
+// SOCK_RAW 的 IPv4 包自带可变长度 IP 头（按 IHL 解析）；DGRAM 与 IPv6 收到的直接是 ICMP 报文。
+// IPPROTO_ICMP raw socket 会收到本机所有 ICMP 流量，type/ident/seq 必须全部匹配。
 #[cfg(unix)]
 fn match_echo_reply(buf: &[u8], echo_reply: u8, ident: u16, seq: u16) -> bool {
     if buf.len() < 8 {
@@ -549,14 +665,36 @@ fn match_echo_reply(buf: &[u8], echo_reply: u8, ident: u16, seq: u16) -> bool {
     }
     let icmp = if buf[0] == echo_reply {
         buf
-    } else if buf.len() >= 28 && buf[0] >> 4 == 4 {
-        &buf[20..]
+    } else if buf[0] >> 4 == 4 {
+        let ihl = usize::from(buf[0] & 0x0f) * 4;
+        if ihl < 20 || buf.len() < ihl + 8 {
+            return false;
+        }
+        &buf[ihl..]
     } else {
         return false;
     };
     icmp[0] == echo_reply
         && u16::from_be_bytes([icmp[4], icmp[5]]) == ident
         && u16::from_be_bytes([icmp[6], icmp[7]]) == seq
+}
+
+/// 校验回包内容及源地址（若内核提供了源地址，则必须与目标 IP 一致，防并发 raw 探测串扰）。
+#[cfg(unix)]
+fn match_echo_reply_from(
+    buf: &[u8],
+    from: &socket2::SockAddr,
+    target: IpAddr,
+    echo_reply: u8,
+    ident: u16,
+    seq: u16,
+) -> bool {
+    if let Some(addr) = from.as_socket()
+        && addr.ip() != target
+    {
+        return false;
+    }
+    match_echo_reply(buf, echo_reply, ident, seq)
 }
 
 // Linux ping socket 内核把 echo id 覆盖为 socket 端口（net/ipv4/ping.c），
@@ -588,7 +726,7 @@ fn dgram_echo_ident(sock: &socket2::Socket, ip: IpAddr) -> Result<u16, String> {
 
 // 优先 SOCK_DGRAM ping socket（无特权即可用，但受 net.ipv4.ping_group_range
 // 限制），失败回退 SOCK_RAW（需 root/CAP_NET_RAW）。返回 (socket, echo ident,
-// 是否 raw)。raw 路径上内核不覆盖 echo id，可用随机 ident。
+// 是否 raw)。raw 路径上内核不覆盖 echo id，使用进程内递增 ident。
 #[cfg(unix)]
 fn open_ping_socket(ip: IpAddr) -> Result<(socket2::Socket, u16, bool), String> {
     use socket2::{Domain, Protocol, Socket, Type};
@@ -604,12 +742,26 @@ fn open_ping_socket(ip: IpAddr) -> Result<(socket2::Socket, u16, bool), String> 
         Err(e) => e.to_string(),
     };
     match Socket::new(domain, Type::RAW, Some(proto)) {
-        Ok(sock) => Ok((sock, rand::random::<u16>(), true)),
+        Ok(sock) => Ok((sock, next_raw_ident(), true)),
         Err(e) => Err(format!(
             "cannot open ICMP socket (ping socket: {dgram_err}; raw socket: {e}); \
              需要内核 net.ipv4.ping_group_range 放开，或以 root/CAP_NET_RAW 运行"
         )),
     }
+}
+
+/// 路由不可达或协议族不可用时立即中止当前候选 IP，交由外层毫秒级切换下一地址族。
+#[cfg(unix)]
+fn is_immediate_route_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+            | ErrorKind::AddrNotAvailable
+            | ErrorKind::NetworkDown
+            | ErrorKind::Unsupported
+    )
 }
 
 #[cfg(unix)]
@@ -630,14 +782,13 @@ fn icmp_ping(
     let mut sent = 0u32;
     let mut received = 0u32;
     let mut rtts = Vec::new();
-    for seq in 0..count {
+    let mut last_send_err: Option<String> = None;
+    for seq in 1..=count {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
         let wait = per.min(remaining).max(Duration::from_millis(50));
-        sock.set_read_timeout(Some(wait))
-            .map_err(|e| e.to_string())?;
         let mut pkt = [0u8; 16];
         pkt[0] = echo_req;
         pkt[4..6].copy_from_slice(&ident.to_be_bytes());
@@ -647,20 +798,42 @@ fn icmp_ping(
             pkt[2..4].copy_from_slice(&sum.to_be_bytes());
         }
         let t0 = Instant::now();
-        if sock.send_to(&pkt, &dest).is_err() {
+        if let Err(err) = sock.send_to(&pkt, &dest) {
+            if is_immediate_route_error(&err) {
+                return Err(format!("send ICMP to {ip}: {err}"));
+            }
+            last_send_err = Some(err.to_string());
             sent += 1;
             continue;
         }
         sent += 1;
-        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
-        while let Ok((n, _)) = sock.recv_from(&mut buf) {
-            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
-            if match_echo_reply(bytes, echo_reply, ident, seq as u16) {
-                received += 1;
-                rtts.push(t0.elapsed());
+        let seq_deadline = deadline.min(Instant::now() + wait);
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 512];
+        // 每次 recv 前按剩余时间收紧 SO_RCVTIMEO，避免 SOCK_RAW 不断收到其它 ICMP 流量导致无限续命挂死。
+        while let Some(rem) = seq_deadline.checked_duration_since(Instant::now()) {
+            if rem.is_zero() {
                 break;
             }
+            sock.set_read_timeout(Some(rem))
+                .map_err(|e| e.to_string())?;
+            match sock.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+                    if match_echo_reply_from(bytes, &from, ip, echo_reply, ident, seq as u16) {
+                        received += 1;
+                        rtts.push(t0.elapsed());
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
         }
+    }
+    if received == 0
+        && let Some(err) = last_send_err
+    {
+        return Err(err);
     }
     let avg = if rtts.is_empty() {
         None
@@ -869,12 +1042,73 @@ mod tests {
         assert!(!match_echo_reply(&req, 0, 0xBEEF, 3));
         // 过短的包不匹配
         assert!(!match_echo_reply(&reply[..7], 0, 0xBEEF, 3));
-        // SOCK_RAW v4 收到的包带 20 字节 IP 头
+        // SOCK_RAW v4 收到的包带 IP 头（含 IHL > 20 带 IP options 的情况）
         let mut with_ip = [0u8; 36];
         with_ip[0] = 0x45;
         with_ip[20..].copy_from_slice(&reply);
         assert!(match_echo_reply(&with_ip, 0, 0xBEEF, 3));
         assert!(!match_echo_reply(&with_ip, 0, 0xBEEF, 4));
+        let mut with_opts = [0u8; 40];
+        with_opts[0] = 0x46; // IHL = 6 (24 bytes)
+        with_opts[24..].copy_from_slice(&reply);
+        assert!(match_echo_reply(&with_opts, 0, 0xBEEF, 3));
+
+        // 源地址不匹配时拒绝，防止并发 raw 探测串扰。
+        let from_self = socket2::SockAddr::from(SocketAddr::new(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+        ));
+        let from_other = socket2::SockAddr::from(SocketAddr::new(
+            IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+            0,
+        ));
+        assert!(match_echo_reply_from(
+            &with_ip,
+            &from_self,
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+            0xBEEF,
+            3
+        ));
+        assert!(!match_echo_reply_from(
+            &with_ip,
+            &from_other,
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+            0xBEEF,
+            3
+        ));
+    }
+
+    #[test]
+    fn interleave_prefers_both_ip_families_and_caps_candidates() {
+        let ips: Vec<IpAddr> = [
+            "2001:db8::1",
+            "2001:db8::2",
+            "192.0.2.1",
+            "198.51.100.1",
+            "192.0.2.1",
+            "203.0.113.1",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        let ordered = interleave_ip_families(ips);
+        assert_eq!(
+            ordered,
+            vec![
+                "192.0.2.1".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
+                "198.51.100.1".parse::<IpAddr>().unwrap(),
+                "2001:db8::2".parse::<IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_ips_strips_ipv6_brackets() {
+        let ips = lookup_ips("[::1]").await.unwrap();
+        assert_eq!(ips, vec![IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)]);
     }
 
     #[cfg(unix)]
