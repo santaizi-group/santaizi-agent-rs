@@ -645,7 +645,6 @@ async fn control_loop(
     host: pb::Host,
     version: String,
 ) {
-    let jobs = Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_JOBS));
     loop {
         // 对齐 Go：每轮重连都做登记/续期检查（未临期是纯本地幂等操作）。
         // 登记失败从 1s 翻倍，封顶 10s；续期失败在 pki 内记退避，不打断现有证书。
@@ -704,7 +703,6 @@ async fn control_loop(
                 &shared,
                 &host,
                 &version,
-                jobs.clone(),
                 device.clone(),
                 legacy,
                 &target,
@@ -744,12 +742,12 @@ async fn control_once(
     shared: &Arc<Shared>,
     host: &pb::Host,
     version: &str,
-    jobs: Arc<Semaphore>,
     device: Arc<Mutex<Option<DeviceCredentials>>>,
     legacy: bool,
     target: &Target,
     established: &mut bool,
 ) -> Result<()> {
+    let jobs = Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_JOBS));
     let mut client =
         pb::santaizi_control_service_client::SantaiziControlServiceClient::with_interceptor(
             channel,
